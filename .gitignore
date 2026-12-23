@@ -18,3 +18,14 @@ logs/
 Thumbs.db
 .vscode/
 .idea/
+
+.env
+.env.*
+*.bak*
+*.pem
+*.key
+*.part
+*.egg-info/
+.pytest_cache/
+work-*.lock
+uat/

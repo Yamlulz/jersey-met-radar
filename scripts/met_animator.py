@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-import os
-import sys
-import time
-import shutil
+"""Capture Jersey Met radar snapshots and render live and historical movies."""
+
 import hashlib
+import os
+import shutil
 import subprocess
+import sys
+import tempfile
+import time
+from argparse import ArgumentParser
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 import yaml
-from argparse import ArgumentParser
 
 
 def die(msg: str, code: int = 2) -> None:
@@ -117,15 +120,14 @@ def scp_upload(
 
     scp_cfg = publish_cfg.get("scp", {}) or {}
     key_path = str(scp_cfg.get("key_path", "")).strip()
-    strict = bool(scp_cfg.get("strict_host_key_checking", False))
+    strict = bool(scp_cfg.get("strict_host_key_checking", True))
     known_hosts = str(scp_cfg.get("known_hosts_path", "~/.ssh/known_hosts"))
 
-    cmd = ["scp"]
+    cmd = ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"]
     if key_path:
         cmd += ["-i", os.path.expanduser(key_path)]
 
-    if not strict:
-        cmd += ["-o", "StrictHostKeyChecking=no"]
+    cmd += ["-o", "StrictHostKeyChecking=" + ("yes" if strict else "no")]
 
     cmd += ["-o", f"UserKnownHostsFile={os.path.expanduser(known_hosts)}"]
     cmd += [str(local_path), remote_target]
@@ -139,6 +141,31 @@ def scp_upload(
     if out.strip():
         log_line(log_path, out.strip())
     return False
+
+
+def encode_video(cmd: List[str], destination: Path, log_path: Path) -> bool:
+    """Only replace an existing movie once the new one contains a video frame."""
+    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        staged = Path(tmp) / destination.name
+        ok, detail = run_cmd([*cmd, str(staged)], log_path)
+        if ok:
+            ok, detail = run_cmd([
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=nb_frames", "-of", "csv=p=0", str(staged),
+            ], log_path)
+        if not ok or not detail.strip().isdigit() or int(detail.strip()) < 1:
+            log_line(log_path, f"Invalid render for {destination.name}: {detail[-500:]}")
+            return False
+        staged.replace(destination)
+        log_line(log_path, f"Built: {destination.name}")
+        return True
+
+
+def publish_video(path: Path, view: Dict[str, Any], settings: Dict[str, Any], log: Path) -> bool:
+    target = str(view.get("remote_target", "")).strip()
+    if not settings.get("enabled") or not target:
+        return True
+    return scp_upload(path, target, settings, log)
 
 
 def ffmpeg_build(
@@ -172,19 +199,8 @@ def ffmpeg_build(
         "-c:v", "libx264",
         "-preset", "fast",
         "-pix_fmt", "yuv420p",
-        str(out_file),
     ]
-
-    log_line(log_path, f"Running ffmpeg for {out_file.name}")
-    ok, out = run_cmd(cmd, log_path)
-    if ok:
-        log_line(log_path, f"Built: {out_file}")
-        return True
-
-    log_line(log_path, f"ffmpeg FAILED for {out_file.name}")
-    if out.strip():
-        log_line(log_path, out.strip())
-    return False
+    return encode_video(cmd, out_file, log_path)
 
 
 def download_sequence(
@@ -210,6 +226,8 @@ def download_sequence(
         dest = frames_dir / name
 
         content = fetch_bytes(url)
+        if not content.startswith(b"\xff\xd8") or not content.rstrip().endswith(b"\xff\xd9"):
+            raise ValueError(f"Missing JPEG markers for {name}")
         digest_parts.append(sha256_bytes(content))
 
         if not dest.exists():
@@ -260,16 +278,14 @@ def radar_live(config: Dict[str, Any], config_dir: Path, force: bool) -> int:
     digest = hashlib.sha256((wide_digest + zoom_digest).encode("utf-8")).hexdigest()
     old = read_text(state_file)
 
-    if (not force) and (digest == old):
+    out_wide = resolve_path(config_dir, wide["out_file"])
+    out_zoom = resolve_path(config_dir, zoom["out_file"])
+    ready = all(p.is_file() and p.stat().st_size for p in (out_wide, out_zoom))
+    if not force and digest == old and ready:
         log_line(log_path, "No new frames; skipping rebuild.")
         return 0
 
-    write_text(state_file, digest)
-    log_line(log_path, "Change detected (or forced); rebuilding MP4s.")
-
-    out_wide = resolve_path(config_dir, wide["out_file"])
-    out_zoom = resolve_path(config_dir, zoom["out_file"])
-
+    state_file.unlink(missing_ok=True)
     ok_wide = ffmpeg_build(
         frames_dir=wide_dir,
         prefix=str(wide["prefix"]),
@@ -291,11 +307,13 @@ def radar_live(config: Dict[str, Any], config_dir: Path, force: bool) -> int:
         log_path=log_path,
     )
 
-    if ok_wide and str(wide.get("remote_target", "")).strip():
-        scp_upload(out_wide, str(wide["remote_target"]), publish_cfg, log_path)
-    if ok_zoom and str(zoom.get("remote_target", "")).strip():
-        scp_upload(out_zoom, str(zoom["remote_target"]), publish_cfg, log_path)
-
+    if not (ok_wide and ok_zoom):
+        return 1
+    if not publish_video(out_wide, wide, publish_cfg, log_path):
+        return 1
+    if not publish_video(out_zoom, zoom, publish_cfg, log_path):
+        return 1
+    write_text(state_file, digest)
     log_line(log_path, "radar-live done")
     return 0
 
@@ -352,7 +370,7 @@ def prepare_tmp_frames(
     window_seconds: int,
 ) -> int:
     ensure_dir(tmp_dir)
-    for p in tmp_dir.iterdir():
+    for p in tmp_dir.glob("frame_*.jpg"):
         if p.is_file():
             try:
                 p.unlink()
@@ -369,12 +387,12 @@ def prepare_tmp_frames(
         name_lower = p.name.lower()
         if not name_lower.endswith(".jpg"):
             continue
-        if token not in name_lower:
+        if name_lower[16:] != token + ".jpg":
             continue
         ts = parse_archive_ts(p.name)
         if ts is None:
             continue
-        if ts >= cutoff:
+        if cutoff <= ts <= time.time():
             records.append((ts, p.name))
 
     records.sort(key=lambda x: (x[0], x[1]))
@@ -383,11 +401,8 @@ def prepare_tmp_frames(
     for idx, (_, fname) in enumerate(records, start=1):
         src = archive_dir / fname
         dst = tmp_dir / f"frame_{idx:05d}.jpg"
-        try:
-            shutil.copy2(src, dst)
-            count += 1
-        except Exception:
-            pass
+        shutil.copy2(src, dst)
+        count += 1
 
     return count
 
@@ -407,10 +422,9 @@ def radar_archive_24h(config: Dict[str, Any], config_dir: Path, force: bool) -> 
     input_fps_24h = int(pl.get("input_fps_24h", 4))
     output_fps_24h = int(pl.get("output_fps_24h", 10))
 
-    # NEW: don’t build until we have at least N “latest token” frames
-    min_frames_to_build = int(pl.get("min_frames_to_build", 2))
-    if min_frames_to_build < 2:
-        min_frames_to_build = 2
+    # Interpolation needs neighbouring frames during archive warm-up.
+    min_frames_to_build = int(pl.get("min_frames_to_build", 4))
+    min_frames_to_build = max(4, min_frames_to_build)
 
     wide = pl["wide"]
     zoom = pl["zoom"]
@@ -472,7 +486,7 @@ def radar_archive_24h(config: Dict[str, Any], config_dir: Path, force: bool) -> 
         )
         return 0
 
-    def build_from_tmp(tmp_dir: Path, out_file: Path, label: str) -> bool:
+    def build_from_tmp(tmp_dir: Path, out_file: Path) -> bool:
         ensure_dir(out_file.parent)
         pattern = str(tmp_dir / "frame_%05d.jpg")
         vf = f"minterpolate=fps={output_fps_24h}:mi_mode=blend"
@@ -485,17 +499,8 @@ def radar_archive_24h(config: Dict[str, Any], config_dir: Path, force: bool) -> 
             "-c:v", "libx264",
             "-preset", "fast",
             "-pix_fmt", "yuv420p",
-            str(out_file),
         ]
-        log_line(log_path, f"Running ffmpeg for {label}")
-        ok, out = run_cmd(cmd, log_path)
-        if ok:
-            log_line(log_path, f"Built: {out_file}")
-            return True
-        log_line(log_path, f"ffmpeg FAILED for {label}")
-        if out.strip():
-            log_line(log_path, out.strip())
-        return False
+        return encode_video(cmd, out_file, log_path)
 
     out_wide = resolve_path(config_dir, wide["out_file"])
     out_zoom = resolve_path(config_dir, zoom["out_file"])
@@ -504,22 +509,24 @@ def radar_archive_24h(config: Dict[str, Any], config_dir: Path, force: bool) -> 
     ok_zoom = False
 
     if wide_count >= min_frames_to_build:
-        ok_wide = build_from_tmp(wide_tmp, out_wide, "WIDE 24h")
+        ok_wide = build_from_tmp(wide_tmp, out_wide)
     else:
         log_line(log_path, f"Wide has only {wide_count} frames; need {min_frames_to_build}. Not building wide.")
 
     if zoom_count >= min_frames_to_build:
-        ok_zoom = build_from_tmp(zoom_tmp, out_zoom, "ZOOM 24h")
+        ok_zoom = build_from_tmp(zoom_tmp, out_zoom)
     else:
         log_line(log_path, f"Zoom has only {zoom_count} frames; need {min_frames_to_build}. Not building zoom.")
 
-    if ok_wide and str(wide.get("remote_target", "")).strip():
-        scp_upload(out_wide, str(wide["remote_target"]), publish_cfg, log_path)
-    if ok_zoom and str(zoom.get("remote_target", "")).strip():
-        scp_upload(out_zoom, str(zoom["remote_target"]), publish_cfg, log_path)
-
-    # Only mark the hour as “built” if we actually produced something.
-    if ok_wide or ok_zoom:
+    if wide_count >= min_frames_to_build and not ok_wide:
+        return 1
+    if zoom_count >= min_frames_to_build and not ok_zoom:
+        return 1
+    if ok_wide and not publish_video(out_wide, wide, publish_cfg, log_path):
+        return 1
+    if ok_zoom and not publish_video(out_zoom, zoom, publish_cfg, log_path):
+        return 1
+    if ok_wide and ok_zoom:
         write_text(last_hour_file, cur_hour)
 
     log_line(log_path, "radar-archive-24h done")
