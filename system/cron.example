@@ -1,2 +1,7 @@
-*/2 * * * * flock -n /tmp/radar_live.lock python3 /path/to/repo/scripts/met_animator.py radar-live --config /path/to/repo/config.yaml >> /path/to/repo/logs/cron-radar-live.log 2>&1
-*/5 * * * * flock -n /tmp/radar_archive.lock python3 /path/to/repo/scripts/met_animator.py radar-archive-24h --config /path/to/repo/config.yaml >> /path/to/repo/logs/cron-radar-archive.log 2>&1
+# Replace /path/to/repo with the checkout path. Create logs/ before installing.
+*/2 * * * * cd /path/to/repo && flock -n work-live.lock bash bin/run.sh radar-live >> logs/cron-radar-live.log 2>&1
+*/5 * * * * cd /path/to/repo && flock -n work-archive.lock bash bin/run.sh radar-archive-24h >> logs/cron-radar-archive.log 2>&1
+# Optional independent satellite feed
+# */15 * * * * cd /path/to/repo && flock -n work-clouds.lock bash bin/run.sh clouds >> logs/cron-clouds.log 2>&1
+# Optional event selection, using the default work directories
+# */15 * * * * cd /path/to/repo && flock -n work-events.lock .venv/bin/python -m scripts.events >> logs/cron-events.log 2>&1

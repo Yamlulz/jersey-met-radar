@@ -6,10 +6,18 @@ publish:
   method: "scp"
   scp:
     key_path: ""
-    strict_host_key_checking: false
+    strict_host_key_checking: true
     known_hosts_path: "~/.ssh/known_hosts"
 
 pipelines:
+  clouds:
+    work_dir: "./work/clouds"
+    prefix: "Satellite"
+    extension: ".JPG"
+    slots: 10
+    newest_first: false
+    target_seconds: 8
+
   radar_live:
     work_dir: "./work/radar_live"
     log_file: "./logs/radar-live.log"
