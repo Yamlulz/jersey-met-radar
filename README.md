@@ -1,6 +1,6 @@
-# Jersey Met Radar Animator
+# Jersey Met Radar and Satellite Animator
 
-Watch rainfall move across the Channel Islands. Collect wide and zoomed Jersey Met images, then choose between the original FFmpeg loops and a 48 fps dissolve renderer with a configurable playback duration.
+Watch rain move across the Channel Islands and cloud systems develop over the Atlantic. Collect wide and zoomed Jersey Met images, then choose between the original FFmpeg loops and a 48 fps dissolve renderer with a configurable playback duration.
 
 [Wide archive sample](https://github.com/Yamlulz/jersey-met-radar/blob/main/media/radar_24h_wide.mp4) · [Zoom archive sample](https://github.com/Yamlulz/jersey-met-radar/blob/main/media/radar_24h_zoom.mp4) · [Jersey Met radar](https://www.gov.je/weather/radar/)
 
@@ -28,6 +28,30 @@ Tests use synthetic JPEGs and local encoders. The last two commands contact Jers
 | radar-archive-24h | Capture every five minutes, render at most once per hour after a successful pair | radar_24h_wide.mp4 and radar_24h_zoom.mp4 under work/radar_archive_24h |
 
 The archive needs at least four captures before its first render. It grows towards 24 hours as the job runs. A manual rebuild with `bash bin/run.sh radar-archive-24h --force` bypasses the hourly gate but still needs enough frames.
+
+## Watch the clouds
+
+[Jersey Met satellite pictures](https://www.gov.je/weather/satellite/) cover a much wider area than the rain radar. The two maps have different scales and update schedules. Keeping separate views preserves the original geography, clock and image credits. A cloud over Jersey need not produce rain.
+
+```bash
+bash bin/run.sh clouds
+.venv/bin/python -m scripts.events
+```
+
+For an existing checkout, install the updated requirements and copy the clouds block from config.example.yaml into pipelines in your local configuration. The jobs are opt-in. See the commented entries in system/cron.example.
+
+The cloud job fetches Satellite01.JPG through Satellite10.JPG in order. It checks JPEG markers and decodes the complete set before archiving the latest slot. Change newest_first only for a feed that runs backwards. Under work/clouds you get two independent 48 fps dissolves.
+
+- **cloud_live.mp4** shows the numbered sequence. Identical inputs skip the encode.
+- **cloud_24h.mp4** uses distinct successive captures retained over the last day. It needs two captures and may cover less than a day. Each input gets the same playback time even across a gap.
+
+The JSON files list inputs and render times. Archive names are UTC receipt times. Read the clock on the image for the observation time. If a feed fails, an older movie may remain on disk. Check its age before showing it. These jobs only write locally.
+
+## Save a moving rain band
+
+Run the event selector every 15 minutes alongside the default radar archive. It checks up to 25 wide captures from the last two hours. At least four are needed. It measures how many pixels change between successive rain masks on a reduced map, weighting the islands four times as heavily. An average of 100 weighted pixels triggers a save. This is a visual heuristic. It can miss stationary rain or react to a map redesign.
+
+Each selected event under work/events includes original wide JPEGs, any satellite snapshots received during that period, a three-frame preview and a JSON manifest. The selector uses the same local timezone as the radar capture job. Use UTC for both to avoid daylight saving ambiguity. A two-hour cooldown limits repeats. By default it rotates the oldest saved event directories after 30 events. Move favourites elsewhere before rotation. Use --limit and --threshold to tune the defaults.
 
 ## Render the dissolve version
 
@@ -82,4 +106,4 @@ The CLI and jobs live in [scripts/met_animator.py](scripts/met_animator.py). [Te
 
 ## Licence
 
-MIT for the project code. Radar imagery comes from Jersey Met and is separate from the software licence.
+MIT for the project code. Radar and satellite imagery comes from Jersey Met and is separate from the software licence.
